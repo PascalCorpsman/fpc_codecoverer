@@ -81,9 +81,8 @@
         <IsPartOfProject Value="True"/>
       </Unit>
       <Unit>
-        <Filename Value="udomxml.pas"/>
+        <Filename Value="../../Sample/DatenSteuerung/udomxml.pas"/>
         <IsPartOfProject Value="True"/>
-        <UnitName Value="uDOMXML"/>
       </Unit>
       <Unit>
         <Filename Value="../lib/uprojectsettings.pas"/>
