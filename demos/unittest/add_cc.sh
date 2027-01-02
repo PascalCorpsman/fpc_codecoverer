@@ -1,5 +1,5 @@
 #!/bin/bash
-cd /sda5/sda5/Tools/Projects/FPC_Understand/CodeCoverer/
+cd "$(dirname "$0")/../../cli" || exit 1
 lazbuild -B CodeCoverrer.lpi
 
 if [[ ! -f CodeCoverrer ]]; then
@@ -7,5 +7,5 @@ if [[ ! -f CodeCoverrer ]]; then
 	exit 1
 fi
 
-./CodeCoverrer Demo_TestProject/fpcunitproject1.lpi add unittestproject
+./CodeCoverrer ../demos/unittest/fpcunitproject1.lpi add
 

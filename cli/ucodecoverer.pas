@@ -22,24 +22,53 @@ Uses
   Classes, SysUtils, udomxml;
 
 Type
-  TCoverageAction = (caAddMeasurement, caDeleteMeasurement);
+  TCoverageAction = (caAddMeasurement, caDeleteMeasurement, caDeleteOldMeasurement);
 
   TCodeCoverer = Class
   private
     Function ActiveProjectFiles(Const AProjectFile: String): TStringList;
     Function ValidateFilesToProcess(AFilesToProcess: TStringList): Boolean;
+    Function LoadSource(Const AFileName: String): String;
+    Procedure SaveSource(Const AFileName, ASource: String);
+    Procedure CheckUnitPath(Const AProjectFile: String; Const AFilesToProcess: TStringList);
     Function AddCoverageMeasurement(Const AProjectFile: String;
-      Const AFilesToProcess: TStringList; AUnitTestProject: Boolean): Boolean;
+      Const AFilesToProcess: TStringList): Boolean;
     Function DelCoverageMeasurement(Const AFilesToProcess: TStringList;
-      AUnitTestProject: Boolean): Boolean;
+      AOldMeasurement: Boolean): Boolean;
   public
-    Function Execute(Const AProjectFile: String; AAction: TCoverageAction;
-      Const ARuleFile: String; AUnitTestProject: Boolean = False): Boolean;
+    Function Execute(Const AProjectFile: String; AAction: TCoverageAction): Boolean;
   End;
 
 Implementation
 
-Uses LazFileUtils, uprojectsettings;
+Uses
+{$IFDEF Windows}
+  Windows,
+{$ENDIF}
+{$IFDEF Unix}
+  BaseUnix,
+{$ENDIF}
+  LazFileUtils, uprojectsettings, umeasurecode;
+
+Function CountText(ACount: Integer; Const AName: String): String;
+Begin
+  Result := IntToStr(ACount) + ' ' + AName;
+  If ACount <> 1 Then Result := Result + 's';
+End;
+
+// The units of the coverer itself can not be measured
+
+Function IsCovererUnit(Const AFileName: String): Boolean;
+Begin
+  Result := SameText(ExtractFileName(AFileName), 'ucoverer.pas') Or
+    SameText(ExtractFileName(AFileName), 'uprojectsettings.pas');
+End;
+
+Function IsProgramFile(Const AFileName: String): Boolean;
+Begin
+  Result := SameText(ExtractFileExt(AFileName), '.lpr') Or
+    SameText(ExtractFileExt(AFileName), '.dpr');
+End;
 
 Function TCodeCoverer.ActiveProjectFiles(Const AProjectFile: String): TStringList;
 Var
@@ -57,7 +86,7 @@ Var
 
   Function NormalizePathDelims(Const APath: String): String;
   Begin
-{$IFDEF Linux}
+{$IFDEF Unix}
     Result := StringReplace(APath, '\', PathDelim, [rfReplaceAll]);
 {$ELSE}
     Result := StringReplace(APath, '/', PathDelim, [rfReplaceAll]);
@@ -83,7 +112,7 @@ Var
     Ext: String;
   Begin
     Ext := LowerCase(ExtractFileExt(AFileName));
-    Result := (Ext = '.pas') Or (Ext = '.lpr');
+    Result := (Ext = '.pas') Or (Ext = '.pp') Or IsProgramFile(AFileName);
   End;
 Begin
   Result := TStringList.Create;
@@ -173,1126 +202,284 @@ Begin
   Result := True;
 End;
 
-Function TCodeCoverer.AddCoverageMeasurement(Const AProjectFile: String;
-  Const AFilesToProcess: TStringList; AUnitTestProject: Boolean): Boolean;
+Function TCodeCoverer.LoadSource(Const AFileName: String): String;
 Var
- j, i: Integer;
-  ImplementationIndex: Integer;
-  BeginIndex: Integer;
-  RoutineEnd: Integer;
-  PrevMeaningfulIndex: Integer;
-  FoundCount: Integer;
-  FileInsertCount: Integer;
-  ExitCount: Integer;
-  UsesTouchedCount: Integer;
-  FileUsesTouched: Boolean;
-  LprUsesTouched: Boolean;
-  LprChanged: Boolean;
-  RoutineAlreadyInstrumented: Boolean;
-  EnterMethodLineIndex: Integer;
-  RoutineIndent: Integer;
+  Stream: TFileStream;
+Begin
+  Result := '';
+  Stream := TFileStream.Create(AFileName, fmOpenRead Or fmShareDenyNone);
+  Try
+    SetLength(Result, Stream.Size);
+    If Result <> '' Then
+      Stream.ReadBuffer(Result[1], Length(Result));
+  Finally
+    Stream.Free;
+  End;
+End;
+
+(*
+ * Writes a new file and exchanges it with the old one afterwards. By this the
+ * source is always complete, even if the application is interrupted while writing
+ * or the disk is full.
+ *)
+
+Procedure TCodeCoverer.SaveSource(Const AFileName, ASource: String);
+Var
+  Stream: TFileStream;
+  FileName, TempName: String;
+  Exchanged: Boolean;
+{$IFDEF Unix}
+  Info: stat;
+{$ENDIF}
+Begin
+  FileName := ReadAllLinks(AFileName, False); // Do not replace a symlink by a file
+  If FileName = '' Then FileName := AFileName;
+  TempName := FileName + '.cctmp';
+  Try
+    Stream := TFileStream.Create(TempName, fmCreate);
+    Try
+      If ASource <> '' Then
+        Stream.WriteBuffer(ASource[1], Length(ASource));
+      FileFlush(Stream.Handle);
+    Finally
+      Stream.Free;
+    End;
+{$IFDEF Windows}
+    Exchanged := MoveFileExW(PWideChar(UTF8Decode(TempName)), PWideChar(UTF8Decode(FileName)),
+      MOVEFILE_REPLACE_EXISTING);
+{$ELSE}
+{$IFDEF Unix}
+    If fpStat(FileName, Info) = 0 Then
+      fpChmod(TempName, Info.st_mode And &7777);
+{$ENDIF}
+    Exchanged := RenameFile(TempName, FileName);
+{$ENDIF}
+    If Not Exchanged Then
+      Raise EInOutError.Create('could not write ' + FileName);
+  Except
+    SysUtils.DeleteFile(TempName);
+    Raise;
+  End;
+End;
+
+(*
+ * The most common reason why a measured project does not compile: it does not
+ * know where to find ucoverer.pas
+ *)
+
+Procedure TCodeCoverer.CheckUnitPath(Const AProjectFile: String;
+  Const AFilesToProcess: TStringList);
+Var
+  Parser: TDomXML;
+  Node: TDomNode;
+  Paths: TStringList;
+  i: Integer;
+  Path: String;
+Begin
+  For i := 0 To AFilesToProcess.Count - 1 Do
+    If SameText(ExtractFileName(AFilesToProcess[i]), 'ucoverer.pas') Then Exit;
+  If FileExists(ExtractFilePath(AProjectFile) + 'ucoverer.pas') Then Exit;
+
+  Parser := TDomXML.Create;
+  Paths := TStringList.Create;
+  Try
+    If Not Parser.LoadFromFile(AProjectFile) Then Exit;
+    // Build modes have their own paths, the one of the default mode is the last one
+    Node := Parser.DocumentElement.FindPath('CONFIG.CompilerOptions.SearchPaths.OtherUnitFiles');
+    Paths.StrictDelimiter := True;
+    Paths.Delimiter := ';';
+    If Assigned(Node) Then
+      Paths.DelimitedText := Node.AttributeValue['Value'];
+    For i := 0 To Paths.Count - 1 Do Begin
+      Path := Trim(StringReplace(Paths[i], '\', '/', [rfReplaceAll]));
+      If Path = '' Then Continue;
+      If Pos('$', Path) <> 0 Then Exit; // Macros are only known by Lazarus
+      If Not FilenameIsAbsolute(Path) Then
+        Path := ExtractFilePath(AProjectFile) + Path;
+      If FileExists(IncludeTrailingPathDelimiter(Path) + 'ucoverer.pas') Then Exit;
+    End;
+  Finally
+    Paths.Free;
+    Parser.Free;
+  End;
+  WriteLn('Hint: ucoverer.pas was not found in the search paths of the project. Add the folder "lib" of');
+  WriteLn('      CodeCoverrer to: Project options -> Compiler options -> Paths -> Other unit files');
+End;
+
+Function TCodeCoverer.AddCoverageMeasurement(Const AProjectFile: String;
+  Const AFilesToProcess: TStringList): Boolean;
+Var
+  i, j: Integer;
+  Removed, Damaged: Integer;
+  CurrentFile, Original, Source: String;
   aUnitName: String;
-  RoutineName: String;
-  QualifiedRoutineName: String;
-  CurrentFile: String;
-  SourceLines: TStringList;
+  NewSources: TStringList; // Filename, String in SourceTexts
+  SourceTexts: Array Of String;
+  MethodNames: TStringList;
+  Coverer: TMeasureCode;
   ProjectSettings: TProjectSettings;
   ProjectSettingsFile: String;
-
-  Function EscapePascalString(Const AValue: String): String;
-  Begin
-    Result := StringReplace(AValue, '''', '''''', [rfReplaceAll]);
-  End;
-
-  Function CodeWithoutLineComment(Const ALine: String): String;
-  Var
-    CommentPos: Integer;
-  Begin
-    CommentPos := Pos('//', ALine);
-    If CommentPos > 0 Then
-      Result := Trim(Copy(ALine, 1, CommentPos - 1))
-    Else
-      Result := Trim(ALine);
-  End;
-
-  Function StartsWithKeyword(Const ALine, AKeyword: String): Boolean;
-  Begin
-    Result := Pos(AKeyword, LowerCase(TrimLeft(ALine))) = 1;
-  End;
-
-  Function IsRoutineStart(Const ALine: String; Out ARoutineName: String): Boolean;
-  Var
-    S: String;
-    CutPos: Integer;
-  Begin
-    Result := False;
-    ARoutineName := '';
-    S := TrimLeft(ALine);
-
-    If StartsWithKeyword(S, 'class procedure ') Then
-      Delete(S, 1, Length('class procedure '))
-    Else If StartsWithKeyword(S, 'class function ') Then
-      Delete(S, 1, Length('class function '))
-    Else If StartsWithKeyword(S, 'class constructor ') Then
-      Delete(S, 1, Length('class constructor '))
-    Else If StartsWithKeyword(S, 'class destructor ') Then
-      Delete(S, 1, Length('class destructor '))
-    Else If StartsWithKeyword(S, 'procedure ') Then
-      Delete(S, 1, Length('procedure '))
-    Else If StartsWithKeyword(S, 'function ') Then
-      Delete(S, 1, Length('function '))
-    Else If StartsWithKeyword(S, 'constructor ') Then
-      Delete(S, 1, Length('constructor '))
-    Else If StartsWithKeyword(S, 'destructor ') Then
-      Delete(S, 1, Length('destructor '))
-    Else
-      Exit;
-
-    CutPos := Pos('(', S);
-    If (CutPos = 0) Or ((Pos(':', S) > 0) And (Pos(':', S) < CutPos)) Then
-      CutPos := Pos(':', S);
-    If (CutPos = 0) Or ((Pos(';', S) > 0) And (Pos(';', S) < CutPos)) Then
-      CutPos := Pos(';', S);
-
-    If CutPos > 0 Then
-      S := Copy(S, 1, CutPos - 1);
-
-    ARoutineName := Trim(S);
-    Result := ARoutineName <> '';
-  End;
-
-  Function IsBeginLine(Const ALine: String): Boolean;
-  Var
-    S: String;
-    p: Integer;
-    NextPos: Integer;
-
-    Function IsIdentChar(C: Char): Boolean;
-    Begin
-      Result := ((C >= 'a') And (C <= 'z')) Or ((C >= '0') And (C <= '9')) Or
-        (C = '_');
-    End;
-  Begin
-    S := LowerCase(CodeWithoutLineComment(ALine));
-    Result := False;
-
-    p := Pos('begin', S);
-    While p > 0 Do Begin
-      If ((p = 1) Or (Not IsIdentChar(S[p - 1]))) And
-        ((p + Length('begin') > Length(S)) Or
-        (Not IsIdentChar(S[p + Length('begin')]))) Then Begin
-        Result := True;
-        Exit;
-      End;
-
-      If p + 1 <= Length(S) Then Begin
-        NextPos := Pos('begin', Copy(S, p + 1, Length(S)));
-        If NextPos > 0 Then
-          p := p + NextPos
-        Else
-          p := 0;
-      End
-      Else
-        p := 0;
-    End;
-  End;
-
-  Function IsCommentOnlyLine(Const ALine: String): Boolean;
-  Var
-    S: String;
-  Begin
-    S := Trim(ALine);
-    Result := (Pos('//', S) = 1) Or (Pos('{', S) = 1) Or (Pos('(*', S) = 1) Or (S = '');
-  End;
-
-  Function LeadingWhitespaceCount(Const ALine: String): Integer;
-  Var
-    k: Integer;
-  Begin
-    Result := 0;
-    For k := 1 To Length(ALine) Do Begin
-      If (ALine[k] = ' ') Or (ALine[k] = #9) Then
-        Inc(Result)
-      Else
-        Exit;
-    End;
-  End;
-
-  Function IsEndLine(Const ALine: String): Boolean;
-  Var
-    S: String;
-  Begin
-    S := LowerCase(Trim(ALine));
-    Result := (S = 'end;') Or (S = 'end');
-  End;
-
-  Function IsEndBlockStarter(Const ALine: String): Boolean;
-  Var
-    S: String;
-  Begin
-    S := LowerCase(Trim(CodeWithoutLineComment(ALine)));
-    Result := (S = 'case') Or (Pos('case ', S) = 1) Or
-      (S = 'try') Or (Pos('try ', S) = 1) Or
-      (S = 'asm') Or (Pos('asm ', S) = 1);
-  End;
-
-  Function IndentFromLine(Const ALine: String): String; forward;
-
-  Function FindImplementationLine(Const ALines: TStringList): Integer;
-  Var
-    k: Integer;
-  Begin
-    Result := -1;
-    For k := 0 To ALines.Count - 1 Do Begin
-      If LowerCase(Trim(ALines[k])) = 'implementation' Then Begin
-        Result := k;
-        Exit;
-      End;
-    End;
-  End;
-
-  Function EnsureImplementationUsesCoverer(ALines: TStringList;
-    AImplementationIndex: Integer): Boolean;
-  Var
-    k: Integer;
-    UsesStart: Integer;
-    UsesEnd: Integer;
-    SemiPos: Integer;
-    ClauseText: String;
-    LineText: String;
-    PrefixText: String;
-    SuffixText: String;
-    T: String;
-  Begin
-    Result := False;
-    UsesStart := -1;
-    UsesEnd := -1;
-
-    k := AImplementationIndex + 1;
-    While k < ALines.Count Do Begin
-      T := Trim(ALines[k]);
-      If (T = '') Or (Pos('//', T) = 1) Or (Pos('{', T) = 1) Or (Pos('(*', T) = 1) Then Begin
-        Inc(k);
-        Continue;
-      End;
-
-      If Pos('uses', LowerCase(TrimLeft(ALines[k]))) = 1 Then
-        UsesStart := k;
-      Break;
-    End;
-
-    If UsesStart = -1 Then Begin
-      ALines.Insert(AImplementationIndex + 1, 'uses ucoverer;');
-      Result := True;
-      Exit;
-    End;
-
-    ClauseText := '';
-    For k := UsesStart To ALines.Count - 1 Do Begin
-      ClauseText := ClauseText + ' ' + LowerCase(ALines[k]);
-      If Pos(';', ALines[k]) > 0 Then Begin
-        UsesEnd := k;
-        Break;
-      End;
-    End;
-
-    If Pos('ucoverer', ClauseText) > 0 Then
-      Exit;
-
-    If UsesEnd = -1 Then Begin
-      ALines.Insert(UsesStart + 1, '  ucoverer;');
-      Result := True;
-      Exit;
-    End;
-
-    LineText := ALines[UsesEnd];
-    SemiPos := LastDelimiter(';', LineText);
-    If SemiPos = 0 Then Begin
-      ALines.Insert(UsesEnd + 1, '  ucoverer;');
-      Result := True;
-      Exit;
-    End;
-
-    PrefixText := Copy(LineText, 1, SemiPos - 1);
-    SuffixText := Copy(LineText, SemiPos, Length(LineText));
-    ALines[UsesEnd] := PrefixText + ', ucoverer' + SuffixText;
-    Result := True;
-  End;
-
-  Function EnsureProgramUsesCoverer(ALines: TStringList): Boolean;
-  Var
-    k: Integer;
-    UsesStart: Integer;
-    UsesEnd: Integer;
-    SemiPos: Integer;
-    ClauseText: String;
-    LineText: String;
-    PrefixText: String;
-    SuffixText: String;
-  Begin
-    Result := False;
-    UsesStart := -1;
-    UsesEnd := -1;
-
-    For k := 0 To ALines.Count - 1 Do Begin
-      If Pos('uses', LowerCase(TrimLeft(ALines[k]))) = 1 Then Begin
-        UsesStart := k;
-        Break;
-      End;
-    End;
-
-    If UsesStart = -1 Then
-      Exit;
-
-    ClauseText := '';
-    For k := UsesStart To ALines.Count - 1 Do Begin
-      ClauseText := ClauseText + ' ' + LowerCase(ALines[k]);
-      If Pos(';', ALines[k]) > 0 Then Begin
-        UsesEnd := k;
-        Break;
-      End;
-    End;
-
-    If Pos('ucoverer', ClauseText) > 0 Then
-      Exit;
-
-    If UsesEnd = -1 Then Begin
-      ALines.Insert(UsesStart + 1, '  ucoverer;');
-      Result := True;
-      Exit;
-    End;
-
-    LineText := ALines[UsesEnd];
-    SemiPos := LastDelimiter(';', LineText);
-    If SemiPos = 0 Then Begin
-      ALines.Insert(UsesEnd + 1, '  ucoverer;');
-      Result := True;
-      Exit;
-    End;
-
-    PrefixText := Copy(LineText, 1, SemiPos - 1);
-    SuffixText := Copy(LineText, SemiPos, Length(LineText));
-    ALines[UsesEnd] := PrefixText + ', ucoverer' + SuffixText;
-    Result := True;
-  End;
-
-  Function FindLineByPrefix(Const ALines: TStringList; Const APrefix: String;
-    AStartIndex: Integer): Integer;
-  Var
-    k: Integer;
-    S: String;
-  Begin
-    Result := -1;
-    For k := AStartIndex To ALines.Count - 1 Do Begin
-      S := LowerCase(Trim(ALines[k]));
-      If Pos(APrefix, S) = 1 Then Begin
-        Result := k;
-        Exit;
-      End;
-    End;
-  End;
-
-  Function HasCallInRange(Const ALines: TStringList; AStartIndex,
-    AEndIndexInclusive: Integer; Const ACallPrefix: String): Boolean; forward;
-
-  Function FindLastLineEquals(Const ALines: TStringList; Const AValue: String): Integer;
-  Var
-    k: Integer;
-  Begin
-    Result := -1;
-    For k := ALines.Count - 1 Downto 0 Do Begin
-      If LowerCase(Trim(ALines[k])) = AValue Then Begin
-        Result := k;
-        Exit;
-      End;
-    End;
-  End;
-
-  Function FindInitializationEndExclusive(Const ALines: TStringList;
-    AInitializationIndex: Integer): Integer;
-  Var
-    k: Integer;
-    S: String;
-  Begin
-    Result := ALines.Count;
-    For k := AInitializationIndex + 1 To ALines.Count - 1 Do Begin
-      S := LowerCase(Trim(ALines[k]));
-      If (S = 'finalization') Or (S = 'end.') Then Begin
-        Result := k;
-        Exit;
-      End;
-    End;
-  End;
-
-  Function FindFinalizationEndExclusive(Const ALines: TStringList;
-    AFinalizationIndex: Integer): Integer;
-  Var
-    k: Integer;
-  Begin
-    Result := ALines.Count;
-    For k := AFinalizationIndex + 1 To ALines.Count - 1 Do Begin
-      If LowerCase(Trim(ALines[k])) = 'end.' Then Begin
-        Result := k;
-        Exit;
-      End;
-    End;
-  End;
-
-  Function HasRegisterTestInInitialization(Const ALines: TStringList;
-    AInitializationIndex, AInitializationEndExclusive: Integer): Boolean;
-  Var
-    k: Integer;
-    S: String;
-  Begin
-    Result := False;
-    For k := AInitializationIndex + 1 To AInitializationEndExclusive - 1 Do Begin
-      S := LowerCase(CodeWithoutLineComment(ALines[k]));
-      If Pos('registertest', S) = 1 Then Begin
-        Result := True;
-        Exit;
-      End;
-    End;
-  End;
-
-  Function EnsureUnitTestProjectCalls(ALines: TStringList;
-    Const AProjectSettingsFile: String): Boolean;
-  Var
-    InitIndex: Integer;
-    InitEndExclusive: Integer;
-    FinalIndex: Integer;
-    FinalEndExclusive: Integer;
-    EndDotIndex: Integer;
-    InsertIndex: Integer;
-    InsertIndent: String;
-  Begin
-    Result := False;
-
-    InitIndex := FindLineByPrefix(ALines, 'initialization', 0);
-    If InitIndex = -1 Then
-      Exit;
-
-    InitEndExclusive := FindInitializationEndExclusive(ALines, InitIndex);
-    If Not HasRegisterTestInInitialization(ALines, InitIndex, InitEndExclusive) Then
-      Exit;
-
-    If Not HasCallInRange(ALines, InitIndex + 1, InitEndExclusive - 1, 'initproject(') Then Begin
-      InsertIndex := InitIndex + 1;
-      While (InsertIndex < InitEndExclusive) And IsCommentOnlyLine(ALines[InsertIndex]) Do
-        Inc(InsertIndex);
-
-      If InsertIndex < ALines.Count Then
-        InsertIndent := IndentFromLine(ALines[InsertIndex])
-      Else
-        InsertIndent := '  ';
-
-      ALines.Insert(InsertIndex, InsertIndent + 'InitProject(''' +
-        EscapePascalString(AProjectSettingsFile) + ''');');
-      Inc(InitEndExclusive);
-      Result := True;
-    End;
-
-    FinalIndex := FindLineByPrefix(ALines, 'finalization', 0);
-    If FinalIndex = -1 Then Begin
-      EndDotIndex := FindLastLineEquals(ALines, 'end.');
-      If EndDotIndex = -1 Then
-        Exit;
-
-      ALines.Insert(EndDotIndex, 'finalization');
-      ALines.Insert(EndDotIndex + 1, '  FinalizeProject();');
-      Result := True;
-      Exit;
-    End;
-
-    FinalEndExclusive := FindFinalizationEndExclusive(ALines, FinalIndex);
-    If Not HasCallInRange(ALines, FinalIndex + 1, FinalEndExclusive - 1, 'finalizeproject(') Then Begin
-      InsertIndex := FinalIndex + 1;
-      While (InsertIndex < FinalEndExclusive) And IsCommentOnlyLine(ALines[InsertIndex]) Do
-        Inc(InsertIndex);
-
-      If InsertIndex < ALines.Count Then
-        InsertIndent := IndentFromLine(ALines[InsertIndex])
-      Else
-        InsertIndent := '  ';
-
-      ALines.Insert(InsertIndex, InsertIndent + 'FinalizeProject();');
-      Result := True;
-    End;
-  End;
-
-  Function HasCallInRange(Const ALines: TStringList; AStartIndex,
-    AEndIndexInclusive: Integer; Const ACallPrefix: String): Boolean;
-  Var
-    k: Integer;
-    S: String;
-    EndIndex: Integer;
-  Begin
-    Result := False;
-    If AStartIndex > AEndIndexInclusive Then
-      Exit;
-
-    EndIndex := AEndIndexInclusive;
-    If EndIndex >= ALines.Count Then
-      EndIndex := ALines.Count - 1;
-
-    For k := AStartIndex To EndIndex Do Begin
-      S := LowerCase(Trim(ALines[k]));
-      If Pos(ACallPrefix, S) = 1 Then Begin
-        Result := True;
-        Exit;
-      End;
-    End;
-  End;
-
-  Function InstrumentLprFile(ALines: TStringList; Const ALprFileName: String;
-    Out AAddedCalls: Integer; Out AUsesTouched: Boolean): Boolean;
-  Var
-    InitIdx: Integer;
-    CreateFormIdx: Integer;
-    RunIdx: Integer;
-    LineIndent: String;
-    ProjectSettingsFile: String;
-  Begin
-    Result := False;
-    AAddedCalls := 0;
-    AUsesTouched := False;
-    ProjectSettingsFile := ChangeFileExt(ExtractFileName(ALprFileName), '.ccv');
-
-    If EnsureProgramUsesCoverer(ALines) Then Begin
-      AUsesTouched := True;
-      Result := True;
-    End;
-
-    InitIdx := FindLineByPrefix(ALines, 'application.initialize;', 0);
-    If InitIdx <> -1 Then Begin
-      CreateFormIdx := FindLineByPrefix(ALines, 'application.createform(', InitIdx + 1);
-      If (CreateFormIdx <> -1) And (CreateFormIdx > InitIdx) Then Begin
-        If Not HasCallInRange(ALines, InitIdx + 1, CreateFormIdx - 1, 'initproject(') Then Begin
-          LineIndent := IndentFromLine(ALines[CreateFormIdx]);
-          ALines.Insert(CreateFormIdx, LineIndent + 'InitProject(''' +
-            EscapePascalString(ProjectSettingsFile) + ''');');
-          Inc(AAddedCalls);
-          Result := True;
-        End;
-      End;
-    End;
-
-    RunIdx := FindLineByPrefix(ALines, 'application.run;', 0);
-    If RunIdx <> -1 Then Begin
-      If Not HasCallInRange(ALines, RunIdx + 1, RunIdx + 3, 'finalizeproject(') Then Begin
-        LineIndent := IndentFromLine(ALines[RunIdx]);
-        ALines.Insert(RunIdx + 1, LineIndent + 'FinalizeProject();');
-        Inc(AAddedCalls);
-        Result := True;
-      End;
-    End;
-  End;
-
-  Function BuildQualifiedRoutineName(Const ALines: TStringList;
-    ARoutineStartIndex: Integer; Const ARoutineName: String): String;
-  Var
-    k: Integer;
-    ParentName: String;
-    CurrentIndent: Integer;
-    ParentIndent: Integer;
-  Begin
-    Result := ARoutineName;
-    CurrentIndent := LeadingWhitespaceCount(ALines[ARoutineStartIndex]);
-
-    If (CurrentIndent = 0) Or (Pos('.', ARoutineName) > 0) Then
-      Exit;
-
-    For k := ARoutineStartIndex - 1 Downto 0 Do Begin
-      If IsRoutineStart(ALines[k], ParentName) Then Begin
-        ParentIndent := LeadingWhitespaceCount(ALines[k]);
-        If ParentIndent < CurrentIndent Then Begin
-          ParentName := BuildQualifiedRoutineName(ALines, k, ParentName);
-          Result := ParentName + '.' + ARoutineName;
-          Exit;
-        End;
-      End;
-    End;
-  End;
-
-  Function FindRoutineBegin(Const ALines: TStringList; AStartIndex,
-    ARoutineIndent: Integer): Integer;
-  Var
-    k: Integer;
-  Begin
-    Result := -1;
-    For k := AStartIndex To ALines.Count - 1 Do Begin
-      If IsBeginLine(ALines[k]) Then Begin
-        If LeadingWhitespaceCount(ALines[k]) <= ARoutineIndent Then Begin
-          Result := k;
-          Exit;
-        End;
-      End;
-    End;
-  End;
-
-  Function FindEnterMethodCallLineIndex(Const ALines: TStringList;
-    ABeginIndex: Integer): Integer;
-  Var
-    k: Integer;
-    S: String;
-  Begin
-    Result := -1;
-    For k := ABeginIndex + 1 To ALines.Count - 1 Do Begin
-      S := Trim(ALines[k]);
-      If IsCommentOnlyLine(S) Then
-        Continue;
-
-      If Pos('entermethod(', LowerCase(S)) = 1 Then
-        Result := k;
-      Exit;
-    End;
-  End;
-
-  Function IndentFromLine(Const ALine: String): String;
-  Var
-    k: Integer;
-  Begin
-    Result := '';
-    For k := 1 To Length(ALine) Do Begin
-      If (ALine[k] <> ' ') And (ALine[k] <> #9) Then
-        Exit;
-      Result := Result + ALine[k];
-    End;
-  End;
-
-  Function IsExitStatement(Const ALine: String): Boolean;
-  Var
-    S: String;
-  Begin
-    S := LowerCase(Trim(ALine));
-    Result := (S = 'exit;') Or (Pos('exit(', S) = 1);
-  End;
-
-  Function IsLeaveMethodStatement(Const ALine: String): Boolean;
-  Var
-    S: String;
-  Begin
-    S := LowerCase(Trim(ALine));
-    Result := (S = 'leavemethod;') Or (Pos('leavemethod(', S) = 1);
-  End;
-
-  Function BuildLeaveMethodCall(Const AIndent, AUnitName,
-    ARoutineName: String): String;
-  Begin
-    Result := AIndent + 'LeaveMethod(''' + EscapePascalString(AUnitName) +
-      ''', ''' + EscapePascalString(ARoutineName) + ''');';
-  End;
-
-  Function RoutineCallIndent(Const ALines: TStringList; ABeginIndex,
-    AEnterMethodLineIndex: Integer): String;
-  Begin
-    // Leave should use exactly the same indentation as Enter.
-    If (AEnterMethodLineIndex >= 0) And (AEnterMethodLineIndex < ALines.Count) Then
-      Result := IndentFromLine(ALines[AEnterMethodLineIndex])
-    Else
-      Result := IndentFromLine(ALines[ABeginIndex]) + '  ';
-  End;
-
-  Function PreviousMeaningfulLineIndex(Const ALines: TStringList;
-    AIndex: Integer): Integer;
-  Var
-    k: Integer;
-  Begin
-    Result := -1;
-    For k := AIndex - 1 Downto 0 Do Begin
-      If Not IsCommentOnlyLine(ALines[k]) Then Begin
-        Result := k;
-        Exit;
-      End;
-    End;
-  End;
-
-  Function FindRoutineEnd(Const ALines: TStringList; ABeginIndex,
-    ASearchEndExclusive: Integer): Integer;
-  Var
-    k: Integer;
-    Depth: Integer;
-  Begin
-    Result := -1;
-    Depth := 1;
-    For k := ABeginIndex + 1 To ASearchEndExclusive - 1 Do Begin
-      If IsCommentOnlyLine(ALines[k]) Then
-        Continue;
-
-      If IsBeginLine(ALines[k]) Then
-        Inc(Depth)
-      Else If IsEndBlockStarter(ALines[k]) Then
-        Inc(Depth)
-      Else If IsEndLine(ALines[k]) Then Begin
-        Dec(Depth);
-        If Depth = 0 Then Begin
-          Result := k;
-          Exit;
-        End;
-      End;
-    End;
-  End;
-
-  Function InsertLeaveMethodBeforeExit(Const ALines: TStringList;
-    AStartIndex, AEndIndex: Integer; Const AUnitName, ARoutineName: String): Integer;
-  Var
-    k: Integer;
-    Indent: String;
-    PrevIndex: Integer;
-    TargetLine: String;
-  Begin
-    Result := 0;
-    k := AStartIndex;
-    While k < AEndIndex Do Begin
-      If IsExitStatement(ALines[k]) Then Begin
-        PrevIndex := PreviousMeaningfulLineIndex(ALines, k);
-        Indent := IndentFromLine(ALines[k]);
-        TargetLine := BuildLeaveMethodCall(Indent, AUnitName, ARoutineName);
-
-        If (PrevIndex = -1) Or (Not IsLeaveMethodStatement(ALines[PrevIndex])) Then Begin
-          ALines.Insert(k, TargetLine);
-          Inc(Result);
-          Inc(AEndIndex);
-          Inc(k);
-        End
-        Else If ALines[PrevIndex] <> TargetLine Then Begin
-          ALines[PrevIndex] := TargetLine;
-          Inc(Result);
-        End;
-      End;
-      Inc(k);
-    End;
-  End;
-
+  HasProgram: Boolean;
+  MeasuredFiles: Integer;
 Begin
-  Result := True;
-
+  Result := False;
   ProjectSettingsFile := ChangeFileExt(AProjectFile, '.ccv');
+  HasProgram := False;
+  MeasuredFiles := 0;
+  SourceTexts := Nil;
   ProjectSettings := TProjectSettings.Create;
+  Coverer := TMeasureCode.Create;
+  NewSources := TStringList.Create;
+  MethodNames := TStringList.Create;
   Try
-    ProjectSettings.LoadFromFile(ProjectSettingsFile);
-    ProjectSettings.ClearKnownMethods;
-
-    FoundCount := 0;
-    UsesTouchedCount := 0;
+    // 1. Create all new sources, nothing is written until everything is known to be ok.
     For i := 0 To AFilesToProcess.Count - 1 Do Begin
       CurrentFile := AFilesToProcess[i];
-      // Überspringe ucoverer.pas, da diese Datei selbst Teil des Coverers ist
-      If LowerCase(ExtractFileName(CurrentFile)) = 'ucoverer.pas' Then
+      If IsCovererUnit(CurrentFile) Then
         Continue;
 
-      SourceLines := TStringList.Create;
-      Try
-        SourceLines.LoadFromFile(CurrentFile);
+      Original := LoadSource(CurrentFile);
+      If CountOldMeasuring(Original) > 0 Then Begin
+        WriteLn('Error: ', CurrentFile);
+        WriteLn('  contains measuring code of CodeCoverrer 0.01, remove it with the action "delold" first.');
+        Exit;
+      End;
 
-        // .lpr: Projektstart/-ende instrumentieren.
-        If LowerCase(ExtractFileExt(CurrentFile)) = '.lpr' Then Begin
-          FileInsertCount := 0;
-          LprUsesTouched := False;
-          LprChanged := InstrumentLprFile(SourceLines, CurrentFile, FileInsertCount,
-            LprUsesTouched);
-          If LprUsesTouched Then
-            Inc(UsesTouchedCount);
+      Source := RemoveMeasuring(Original, Removed, Damaged);
+      If Damaged > 0 Then Begin
+        WriteLn('Error: ', CurrentFile);
+        WriteLn('  contains damaged measuring code, please search for ', MARK_START, ' or ', MARK_END, ' and remove it by hand.');
+        Exit;
+      End;
+
+      aUnitName := ExtractFileNameOnly(CurrentFile);
+      MethodNames.Clear;
+      Source := Coverer.AddMeasuring(Source, aUnitName, ProjectSettingsFile, MethodNames);
+      If Coverer.Error <> '' Then Begin
+        If IsProgramFile(CurrentFile) Then Begin
+          WriteLn('Error: ', CurrentFile);
+          WriteLn('  could not add the measuring code: ', Coverer.Error);
+          Exit;
         End;
+        WriteLn('  ', ExtractFileName(CurrentFile), ': NOT measured, ', Coverer.Error);
+      End
+      Else Begin
+        WriteLn('  ', ExtractFileName(CurrentFile), ': ', CountText(Coverer.MethodCount, 'method'));
+        If Coverer.MethodCount > 0 Then Inc(MeasuredFiles);
+      End;
+      For j := 0 To Coverer.Skipped.Count - 1 Do
+        WriteLn('    not measured: ', Coverer.Skipped[j]);
+      For j := 0 To MethodNames.Count - 1 Do
+        ProjectSettings.AddKnownMethod(aUnitName, MethodNames[j]);
+      If IsProgramFile(CurrentFile) Then
+        HasProgram := True;
 
-        ImplementationIndex := FindImplementationLine(SourceLines);
-        If ImplementationIndex = -1 Then Begin
-          // .lpr files have no implementation section.
-          If LowerCase(ExtractFileExt(CurrentFile)) = '.lpr' Then Begin
-            // InstrumentLprFile wurde oben bereits ausgeführt.
-            If LprChanged Then Begin
-              SourceLines.SaveToFile(CurrentFile);
-            End;
-          End;
-          Continue;
+      If Source <> Original Then Begin
+        If Not FileIsWritable(CurrentFile) Then Begin
+          WriteLn('Error: file is write protected: ', CurrentFile);
+          Exit;
         End;
-
-        FileUsesTouched := EnsureImplementationUsesCoverer(SourceLines, ImplementationIndex);
-        If FileUsesTouched Then
-          Inc(UsesTouchedCount);
-
-        FileInsertCount := 0;
-
-        If AUnitTestProject Then Begin
-          If EnsureUnitTestProjectCalls(SourceLines,
-            ChangeFileExt(ExtractFileName(AProjectFile), '.ccv')) Then
-            Inc(FileInsertCount);
-        End;
-
-        aUnitName := ExtractFileNameOnly(CurrentFile);
-        j := ImplementationIndex + 1;
-        While j < SourceLines.Count Do Begin
-          If IsRoutineStart(SourceLines[j], RoutineName) Then Begin
-            RoutineIndent := LeadingWhitespaceCount(SourceLines[j]);
-            QualifiedRoutineName := BuildQualifiedRoutineName(SourceLines, j, RoutineName);
-            BeginIndex := FindRoutineBegin(SourceLines, j + 1, RoutineIndent);
-            If BeginIndex <> -1 Then Begin
-              EnterMethodLineIndex := FindEnterMethodCallLineIndex(SourceLines, BeginIndex);
-              RoutineAlreadyInstrumented := EnterMethodLineIndex <> -1;
-              If Not RoutineAlreadyInstrumented Then Begin
-                SourceLines.Insert(BeginIndex + 1,
-                  IndentFromLine(SourceLines[BeginIndex]) +
-                  '  EnterMethod(''' + EscapePascalString(aUnitName) + ''', ''' +
-                  EscapePascalString(QualifiedRoutineName) + ''');');
-                Inc(FileInsertCount);
-                Inc(BeginIndex);
-                EnterMethodLineIndex := BeginIndex;
-              End
-              Else Begin
-                // Bestehenden EnterMethod-Aufruf auf das aktuelle Namensschema
-                // normalisieren (wichtig fuer verschachtelte Routinen).
-                If Trim(SourceLines[EnterMethodLineIndex]) <>
-                  Trim(IndentFromLine(SourceLines[EnterMethodLineIndex]) +
-                  'EnterMethod(''' + EscapePascalString(aUnitName) + ''', ''' +
-                  EscapePascalString(QualifiedRoutineName) + ''');') Then Begin
-                  SourceLines[EnterMethodLineIndex] :=
-                    IndentFromLine(SourceLines[EnterMethodLineIndex]) +
-                    'EnterMethod(''' + EscapePascalString(aUnitName) + ''', ''' +
-                    EscapePascalString(QualifiedRoutineName) + ''');';
-                  Inc(FileInsertCount);
-                End;
-              End;
-
-              // Methode immer erfassen: entweder bereits instrumentiert
-              // oder soeben mit EnterMethod versehen.
-              ProjectSettings.AddKnownMethod(aUnitName, QualifiedRoutineName);
-              Inc(FoundCount);
-
-              RoutineEnd := FindRoutineEnd(SourceLines, BeginIndex, SourceLines.Count);
-              If RoutineEnd <> -1 Then Begin
-                ExitCount := InsertLeaveMethodBeforeExit(SourceLines, BeginIndex + 1,
-                  RoutineEnd, aUnitName, QualifiedRoutineName);
-                Inc(FileInsertCount, ExitCount);
-
-                // Nach möglichen Einfügungen neu ermitteln, damit die Indizes wieder stimmen.
-                RoutineEnd := FindRoutineEnd(SourceLines, BeginIndex, SourceLines.Count);
-
-                // Füge LeaveMethod vor dem finalen End; der Routine ein (falls nicht schon vorhanden).
-                If RoutineEnd <> -1 Then Begin
-                  PrevMeaningfulIndex := PreviousMeaningfulLineIndex(SourceLines,
-                    RoutineEnd);
-                  RoutineName := BuildLeaveMethodCall(
-                    RoutineCallIndent(SourceLines, BeginIndex,
-                    EnterMethodLineIndex), aUnitName,
-                    QualifiedRoutineName);
-                  If (PrevMeaningfulIndex = -1) Or
-                    (Not IsLeaveMethodStatement(SourceLines[PrevMeaningfulIndex])) Then Begin
-                    SourceLines.Insert(RoutineEnd, RoutineName);
-                    Inc(FileInsertCount);
-                    Inc(RoutineEnd);
-                  End
-                  Else If SourceLines[PrevMeaningfulIndex] <> RoutineName Then Begin
-                    SourceLines[PrevMeaningfulIndex] := RoutineName;
-                    Inc(FileInsertCount);
-                  End;
-                End;
-
-                // Nicht hinter das Routinenende springen, sonst werden
-                // nested Routinen uebersprungen.
-                Inc(j);
-                Continue;
-              End;
-
-              Inc(j);
-              Continue;
-            End;
-          End;
-
-          Inc(j);
-        End;
-
-        If (FileInsertCount > 0) Or FileUsesTouched Then
-          SourceLines.SaveToFile(CurrentFile);
-      Finally
-        SourceLines.Free;
+        NewSources.Add(CurrentFile);
+        SetLength(SourceTexts, NewSources.Count);
+        SourceTexts[NewSources.Count - 1] := Source;
       End;
     End;
 
-    WriteLn('EnterMethods total: ', FoundCount);    
+    If ProjectSettings.GetMethodCount = 0 Then Begin
+      WriteLn('Error: no methods found that could be measured.');
+      Exit;
+    End;
 
+    // 2. Write
     ProjectSettings.SaveToFile(ProjectSettingsFile);
-    WriteLn('Project settings saved: ', ProjectSettingsFile, ' (', ProjectSettings.GetMethodCount, ' known methods)');
+    For i := 0 To NewSources.Count - 1 Do
+      SaveSource(NewSources[i], SourceTexts[i]);
+
+    WriteLn('Measuring ', CountText(ProjectSettings.GetMethodCount, 'method'), ' in ', CountText(MeasuredFiles, 'file'), '.');
+    WriteLn('Recording: ', ProjectSettingsFile);
+    If Not HasProgram Then
+      WriteLn('Hint: the project has no .lpr file, call InitProject of the unit ucoverer by yourself.');
+    CheckUnitPath(AProjectFile, AFilesToProcess);
+    WriteLn('Next: compile and run the project, then open the recording with CCV_Visualizer.');
+    WriteLn('      The action "del" restores the sources.');
+    Result := True;
   Finally
+    MethodNames.Free;
+    NewSources.Free;
+    Coverer.Free;
     ProjectSettings.Free;
   End;
 End;
 
 Function TCodeCoverer.DelCoverageMeasurement(Const AFilesToProcess: TStringList;
-  AUnitTestProject: Boolean): Boolean;
+  AOldMeasurement: Boolean): Boolean;
 Var
   i: Integer;
-  CurrentFile: String;
-  SourceLines: TStringList;
-  FileChanged: Boolean;
-  DeleteCount: Integer;
-  UsesTouchedCount: Integer;
-
-  Function RemoveUcovererFromUses(ALines: TStringList): Boolean;
-  Var
-    k: Integer;
-    ScanIndex: Integer;
-    UsesStart: Integer;
-    UsesEnd: Integer;
-    LineText: String;
-    CodePart: String;
-    CommentPart: String;
-    CommentPos: Integer;
-    ClauseTouched: Boolean;
-    LineChanged: Boolean;
-
-    Function CodeWithoutLineComment(Const ALine: String): String;
-    Var
-      aCommentPos: Integer;
-    Begin
-      aCommentPos := Pos('//', ALine);
-      If aCommentPos > 0 Then
-        Result := Trim(Copy(ALine, 1, aCommentPos - 1))
-      Else
-        Result := Trim(ALine);
-    End;
-
-    Function RemoveUcovererFromCode(Const ACode: String; Out AChanged: Boolean): String;
-    Var
-      Prev: String;
-    Begin
-      Result := ACode;
-
-      Result := StringReplace(Result, ', ucoverer', '', [rfIgnoreCase, rfReplaceAll]);
-      Result := StringReplace(Result, ',ucoverer', '', [rfIgnoreCase, rfReplaceAll]);
-      Result := StringReplace(Result, 'ucoverer,', '', [rfIgnoreCase, rfReplaceAll]);
-      Result := StringReplace(Result, 'ucoverer;', ';', [rfIgnoreCase, rfReplaceAll]);
-      Result := StringReplace(Result, 'uses ucoverer', 'uses ', [rfIgnoreCase, rfReplaceAll]);
-      Result := StringReplace(Result, ' ucoverer ', ' ', [rfIgnoreCase, rfReplaceAll]);
-
-      Repeat
-        Prev := Result;
-        Result := StringReplace(Result, ',,', ',', [rfReplaceAll]);
-        Result := StringReplace(Result, ', ,', ',', [rfReplaceAll]);
-        Result := StringReplace(Result, ', ;', ';', [rfReplaceAll]);
-        Result := StringReplace(Result, '  ', ' ', [rfReplaceAll]);
-      Until Prev = Result;
-
-      AChanged := Result <> ACode;
-    End;
-
-    Function IsEmptyUsesClause(Const AStart, AEnd: Integer): Boolean;
-    Var
-      ClauseCode: String;
-      p: Integer;
-    Begin
-      ClauseCode := '';
-      For p := AStart To AEnd Do
-        ClauseCode := ClauseCode + ' ' + CodeWithoutLineComment(ALines[p]);
-
-      ClauseCode := LowerCase(Trim(ClauseCode));
-      If Pos('uses', ClauseCode) = 1 Then
-        Delete(ClauseCode, 1, Length('uses'));
-      ClauseCode := Trim(ClauseCode);
-
-      If (Length(ClauseCode) > 0) And (ClauseCode[Length(ClauseCode)] = ';') Then
-        Delete(ClauseCode, Length(ClauseCode), 1);
-      ClauseCode := Trim(ClauseCode);
-
-      Result := ClauseCode = '';
-    End;
-  Begin
-    Result := False;
-    ScanIndex := 0;
-
-    While ScanIndex < ALines.Count Do Begin
-      UsesStart := -1;
-      UsesEnd := -1;
-
-      // Finde nächste uses-Klausel ab ScanIndex.
-      For k := ScanIndex To ALines.Count - 1 Do Begin
-        If Pos('uses', LowerCase(TrimLeft(ALines[k]))) = 1 Then Begin
-          UsesStart := k;
-          Break;
-        End;
-      End;
-
-      If UsesStart = -1 Then
-        Exit;
-
-      // Finde Ende der uses-Klausel (;)
-      For k := UsesStart To ALines.Count - 1 Do Begin
-        If Pos(';', ALines[k]) > 0 Then Begin
-          UsesEnd := k;
-          Break;
-        End;
-      End;
-
-      If UsesEnd = -1 Then
-        Exit;
-
-      ClauseTouched := False;
-      For k := UsesStart To UsesEnd Do Begin
-        LineText := ALines[k];
-        CommentPos := Pos('//', LineText);
-        If CommentPos > 0 Then Begin
-          CodePart := Copy(LineText, 1, CommentPos - 1);
-          CommentPart := Copy(LineText, CommentPos, Length(LineText));
-        End
-        Else Begin
-          CodePart := LineText;
-          CommentPart := '';
-        End;
-
-        CodePart := RemoveUcovererFromCode(CodePart, LineChanged) + CommentPart;
-        If LineChanged Then Begin
-          ClauseTouched := True;
-          ALines[k] := CodePart;
-        End;
-      End;
-
-      If ClauseTouched Then Begin
-        Result := True;
-
-        // Falls die uses-Klausel nach dem Entfernen leer ist: komplett loeschen.
-        If IsEmptyUsesClause(UsesStart, UsesEnd) Then Begin
-          For k := UsesEnd Downto UsesStart Do
-            ALines.Delete(k);
-          ScanIndex := UsesStart;
-        End
-        Else
-          ScanIndex := UsesEnd + 1;
-      End
-      Else
-        ScanIndex := UsesEnd + 1;
-    End;
-  End;
-
-  Function DeleteMethodCalls(ALines: TStringList; Const AMethodName: String): Integer;
-  Var
-    k: Integer;
-    S: String;
-
-    Function CodeWithoutLineComment(Const ALine: String): String;
-    Var
-      CommentPos: Integer;
-    Begin
-      CommentPos := Pos('//', ALine);
-      If CommentPos > 0 Then
-        Result := Trim(Copy(ALine, 1, CommentPos - 1))
-      Else
-        Result := Trim(ALine);
-    End;
-  Begin
-    Result := 0;
-    k := 0;
-    While k < ALines.Count Do Begin
-      S := LowerCase(CodeWithoutLineComment(ALines[k]));
-
-      If (Pos(AMethodName + '(', S) = 1) Or (S = AMethodName + ';') Then Begin
-        ALines.Delete(k);
-        Inc(Result);
-        Continue;
-      End;
-
-      Inc(k);
-    End;
-  End;
-
+  Removed, Damaged: Integer;
+  RestoredCount: Integer;
+  CurrentFile, Original, Source: String;
 Begin
   Result := True;
-
-  If AUnitTestProject Then Begin
-    // Aktuell keine abweichende Delete-Logik notwendig.
-  End;
-
-  DeleteCount := 0;
-  UsesTouchedCount := 0;
-
+  RestoredCount := 0;
   For i := 0 To AFilesToProcess.Count - 1 Do Begin
     CurrentFile := AFilesToProcess[i];
-    // Überspringe ucoverer.pas, da diese Datei selbst Teil des Coverers ist.
-    If LowerCase(ExtractFileName(CurrentFile)) = 'ucoverer.pas' Then
+    If IsCovererUnit(CurrentFile) Then
       Continue;
 
-    SourceLines := TStringList.Create;
-    Try
-      SourceLines.LoadFromFile(CurrentFile);
-      FileChanged := False;
+    Original := LoadSource(CurrentFile);
+    Source := RemoveMeasuring(Original, Removed, Damaged);
+    If Damaged > 0 Then Begin
+      WriteLn('  Warning: ', CurrentFile);
+      WriteLn('    contains damaged measuring code, please search for ', MARK_START, ' or ', MARK_END, ' and remove it by hand.');
+      Result := False;
+    End;
+    If AOldMeasurement Then
+      Source := RemoveOldMeasuring(Source, Removed)
+    Else If CountOldMeasuring(Source) > 0 Then Begin
+      WriteLn('  Warning: ', CurrentFile);
+      WriteLn('    contains measuring code of CodeCoverrer 0.01, use the action "delold" to remove it.');
+      Result := False;
+    End;
 
-      // Entferne ucoverer aus uses
-      If RemoveUcovererFromUses(SourceLines) Then Begin
-        Inc(UsesTouchedCount);
-        FileChanged := True;
-      End;
-
-      // Entferne EnterMethod Aufrufe
-      DeleteCount := DeleteMethodCalls(SourceLines, 'entermethod');
-      If DeleteCount > 0 Then Begin
-        FileChanged := True;
-        WriteLn('Removed ', DeleteCount, ' EnterMethod calls');
-      End;
-
-      // Entferne LeaveMethod Aufrufe
-      DeleteCount := DeleteMethodCalls(SourceLines, 'leavemethod');
-      If DeleteCount > 0 Then Begin
-        FileChanged := True;
-        WriteLn('Removed ', DeleteCount, ' LeaveMethod calls');
-      End;
-
-      // Entferne InitProject Aufrufe
-      DeleteCount := DeleteMethodCalls(SourceLines, 'initproject');
-      If DeleteCount > 0 Then Begin
-        FileChanged := True;
-        WriteLn('Removed ', DeleteCount, ' InitProject calls');
-      End;
-
-      // Entferne FinalizeProject Aufrufe
-      DeleteCount := DeleteMethodCalls(SourceLines, 'finalizeproject');
-      If DeleteCount > 0 Then Begin
-        FileChanged := True;
-        WriteLn('Removed ', DeleteCount, ' FinalizeProject calls');
-      End;
-
-      If FileChanged Then Begin
-        SourceLines.SaveToFile(CurrentFile);
-        WriteLn('Cleaned coverage measurement from: ', CurrentFile);
-      End;
-    Finally
-      SourceLines.Free;
+    If Source <> Original Then Begin
+      SaveSource(CurrentFile, Source);
+      If Damaged > 0 Then
+        WriteLn('  ', ExtractFileName(CurrentFile), ': restored, except of the damaged part')
+      Else
+        WriteLn('  ', ExtractFileName(CurrentFile), ': restored');
+      Inc(RestoredCount);
     End;
   End;
 
-  WriteLn('Uses clauses touched: ', UsesTouchedCount);
+  If (RestoredCount = 0) And Result Then
+    WriteLn('Nothing to remove, the sources contain no measuring code.');
+  If RestoredCount > 0 Then
+    WriteLn('Removed the measuring code from ', CountText(RestoredCount, 'file'), '.');
 End;
 
-Function TCodeCoverer.Execute(Const AProjectFile: String; AAction: TCoverageAction;
-  Const ARuleFile: String; AUnitTestProject: Boolean): Boolean;
-Const
-  ACTION_NAMES: Array[TCoverageAction] Of String = ('add', 'del');
+Function TCodeCoverer.Execute(Const AProjectFile: String; AAction: TCoverageAction): Boolean;
 Var
   FilesToProcess: TStringList;
+  ProjectFile: String;
 Begin
   Result := False;
-  FilesToProcess := ActiveProjectFiles(AProjectFile);
+  ProjectFile := ExpandFileName(AProjectFile);
+  FilesToProcess := ActiveProjectFiles(ProjectFile);
   Try
-    WriteLn('Project file: ', AProjectFile);
-    WriteLn('Action: ', ACTION_NAMES[AAction]);
-
-    If ARuleFile <> '' Then
-      WriteLn('Rule file: ', ARuleFile)
-    Else
-      WriteLn('Rule file: <none>');
-
-    If AUnitTestProject Then
-      WriteLn('Mode: unittestproject')
-    Else
-      WriteLn('Mode: default');
-
-    WriteLn('Files to process: ', FilesToProcess.Count);
-
+    WriteLn('CodeCoverrer: ', ProjectFile);
     If Not ValidateFilesToProcess(FilesToProcess) Then
       Exit;
 
-    Case AAction Of
-      caAddMeasurement:
-        Result := AddCoverageMeasurement(AProjectFile, FilesToProcess,
-          AUnitTestProject);
-      caDeleteMeasurement:
-        Result := DelCoverageMeasurement(FilesToProcess, AUnitTestProject);
+    Try
+      Case AAction Of
+        caAddMeasurement:
+          Result := AddCoverageMeasurement(ProjectFile, FilesToProcess);
+        caDeleteMeasurement, caDeleteOldMeasurement:
+          Result := DelCoverageMeasurement(FilesToProcess, AAction = caDeleteOldMeasurement);
+      End;
+    Except
+      On E: Exception Do
+        WriteLn('Error: ', E.Message);
     End;
   Finally
     FilesToProcess.Free;

@@ -56,7 +56,7 @@
     </Target>
     <SearchPaths>
       <IncludeFiles Value="$(ProjOutDir)"/>
-      <OtherUnitFiles Value=".."/>
+      <OtherUnitFiles Value="..;..\..\lib"/>
       <UnitOutputDirectory Value="lib\$(TargetCPU)-$(TargetOS)"/>
     </SearchPaths>
     <Linking>
@@ -71,8 +71,11 @@
     </Linking>
     <Other>
       <ExecuteBefore>
-        <Command Value="\sda5\sda5\Tools\Projects\FPC_Understand\CodeCoverer\Demo_Project1\add_cc.sh"/>
+        <Command Value="..\..\cli\CodeCoverrer$(ExeExt) project1.lpi add"/>
       </ExecuteBefore>
+      <ExecuteAfter>
+        <Command Value="..\..\cli\CodeCoverrer$(ExeExt) project1.lpi del"/>
+      </ExecuteAfter>
     </Other>
   </CompilerOptions>
   <Debugging>

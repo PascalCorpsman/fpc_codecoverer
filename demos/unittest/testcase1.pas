@@ -19,7 +19,7 @@ Unit TestCase1;
 Interface
 
 Uses
- Classes, SysUtils, fpcunit, testregistry, udut;
+ Classes, SysUtils, fpcunit, testregistry, udut, ucoverer;
 
 Type
 
@@ -78,11 +78,11 @@ Begin
    * This is a special test, as it utilices the ucoverer to directly detect if
    * the testcoverage was reached.
    *
-   * Hint, if you want to have breakpoints in the code while execution you have
-   * to remove the "rm_cc.sh" from the "Execute After" section.
+   * Hint, the measuring code does not change the line numbers, breakpoints work
+   * as usual.
    *)
   Coverage := GetLiveCoverage;
-  s := format('Expect coverage to be 100%, but is only %d', [round(Coverage * 100)]);
+  s := format('Expect coverage to be 100%%, but is only %d%%', [round(Coverage * 100)]);
   AssertTrue(s, Coverage >= 1.00);
 End;
 

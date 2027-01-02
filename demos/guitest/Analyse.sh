@@ -1,5 +1,5 @@
 #!/bin/bash
-cd /sda5/sda5/Tools/Projects/FPC_Understand/CodeCoverer/Visualizer/
+cd "$(dirname "$0")/../../visualizer" || exit 1
 lazbuild -B CCV_Visualizer.lpi
 
 if [[ ! -f CCV_Visualizer ]]; then
@@ -7,5 +7,5 @@ if [[ ! -f CCV_Visualizer ]]; then
 	exit 1
 fi
 
-./CCV_Visualizer /sda5/sda5/Tools/Projects/FPC_Understand/CodeCoverer/Demo_Project1/project1.ccv
+./CCV_Visualizer ../demos/guitest/project1.ccv
 

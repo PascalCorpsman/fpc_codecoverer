@@ -19,11 +19,11 @@
         <CompilerOptions>
           <Version Value="11"/>
           <Target>
-            <Filename Value="../CodeCoverrer"/>
+            <Filename Value="CodeCoverrer"/>
           </Target>
           <SearchPaths>
             <IncludeFiles Value="$(ProjOutDir)"/>
-            <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse"/>
+            <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse;../lib"/>
             <UnitOutputDirectory Value="lib/$(TargetCPU)-$(TargetOS)"/>
           </SearchPaths>
           <Parsing>
@@ -47,11 +47,6 @@
               <TrashVariables Value="True"/>
               <UseExternalDbgSyms Value="True"/>
             </Debugging>
-            <Options>
-              <Win32>
-                <GraphicApplication Value="True"/>
-              </Win32>
-            </Options>
           </Linking>
           <Other>
             <CompilerMessages>
@@ -86,12 +81,16 @@
         <IsPartOfProject Value="True"/>
       </Unit>
       <Unit>
-        <Filename Value="../../Sample/DatenSteuerung/udomxml.pas"/>
+        <Filename Value="udomxml.pas"/>
         <IsPartOfProject Value="True"/>
         <UnitName Value="uDOMXML"/>
       </Unit>
       <Unit>
-        <Filename Value="uprojectsettings.pas"/>
+        <Filename Value="../lib/uprojectsettings.pas"/>
+        <IsPartOfProject Value="True"/>
+      </Unit>
+      <Unit>
+        <Filename Value="umeasurecode.pas"/>
         <IsPartOfProject Value="True"/>
       </Unit>
     </Units>
@@ -103,7 +102,7 @@
     </Target>
     <SearchPaths>
       <IncludeFiles Value="$(ProjOutDir)"/>
-      <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse"/>
+      <OtherUnitFiles Value="../../Sample/OpenGL;../../Sample/DatenSteuerung;../../Sample/TCP_IP;../../Sample/Graphik;../units;../../Sample/synapse;../lib"/>
       <UnitOutputDirectory Value="lib/$(TargetCPU)-$(TargetOS)"/>
     </SearchPaths>
     <Linking>
