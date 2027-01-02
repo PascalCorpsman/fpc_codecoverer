@@ -9,4 +9,4 @@ Start it with a .ccv file as parameter, drop the file onto the window or use the
 - **Problems**: only visible if the recording is incomplete, e.g. because a thread was killed.
 - `F5` reads the file again after the project was executed once more.
 
-![](../doc/ccv_visualizer_preview.png)
+![CCV Visualizer showing the Coverage tab with per-unit coverage, method filters, call counts, and timings](../doc/ccv_visualizer_preview.png)

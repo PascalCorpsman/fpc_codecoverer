@@ -6,11 +6,11 @@ There are multiple reasons to measure how much code was executed during a specif
 > This project is in a prototype state, which means that large parts of the codebase are currently "vibe coded" to test the principles and feasibility. The plan is to rework the complete codebase after its usefulness has been proven.
 
 
-Unit tests fail if not 100% of the methods are covered:
-![](doc/unittest_fail.png)
+The FPCUnit demo's `CoverTest` fails when `Test3` leaves `TDut.Method3` uncalled:
+![FPCUnit: five tests run, one failure with 92% method coverage](doc/unittest_fail.png)
 
-Unit tests pass when all DUT methods are called:
-![](doc/unittest_pass.png)
+Uncomment the assertion in `Test3` in [testcase1.pas](demos/unittest/testcase1.pas) and rebuild the demo to reach 100% method coverage and pass all tests:
+![FPCUnit: all five tests pass, including CoverTest](doc/unittest_pass.png)
 
 To measure code coverage, you need multiple steps:
 
